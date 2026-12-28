@@ -355,14 +355,14 @@ function renderPatients(app){
   const fill = () => {
     const month = today().slice(0,7);
     list.replaceChildren(...db.patients
-      .filter(p => (p.name + " " + p.tz + " " + p.city).includes(search))
+      .filter(p => [p.name, p.tz, p.address, p.city].join(" ").includes(search))
       .sort((a,b) => !!a.closed - !!b.closed || a.name.localeCompare(b.name,"he"))
       .map(p => {
         const cat = category(periodAt(p.id, today()).category);
         const done = visitsOf(p.id).filter(v => v.status === "done" && v.date.startsWith(month)).length;
         return h("div",{class:"item row", role:"button", tabindex:"0", style:"cursor:pointer", onclick:() => showPatient(p.id)},
           h("div",{style:"flex:1"}, h("b",null,p.name),
-            h("div",{class:"muted"}, [p.city, cat.name].join(" · ")),
+            h("div",{class:"muted"}, [p.address, p.city, cat.name].filter(Boolean).join(" · ")),
             p.closed ? h("span",{class:"tag late"}, "הסתיים " + fmt(p.closed)) : null,
             parseCoords(p.coords) ? null : h("span",{class:"tag late"},"חסר מיקום")),
           h("div",{class:"tag"}, cat.perMonth ? done + " / " + cat.perMonth : "חד פעמי"));
@@ -371,7 +371,7 @@ function renderPatients(app){
   fill();
   app.append(h("div",{class:"card"},
     h("div",{class:"row"}, btn("+ מטופל חדש", () => editPatient(), "p"),
-      h("input",{type:"search", placeholder:"חיפוש: שם / ת\"ז / יישוב", value:search, style:"flex:1;min-width:160px;width:auto", oninput:e => { search = e.target.value; fill(); }})),
+      h("input",{type:"search", placeholder:"חיפוש: שם / כתובת / יישוב", value:search, style:"flex:1;min-width:160px;width:auto", oninput:e => { search = e.target.value; fill(); }})),
     list));
 }
 
@@ -405,11 +405,14 @@ function editPatient(id){
   const submit = () => {
     const v = Object.fromEntries(Object.entries(f).map(([k,el]) => [k, el.value.trim()]));
     v.tz = v.tz.replace(/\D/g,"");
-    if (!v.name || !v.tz || !v.admitted || !v.city) return alert("שם, ת\"ז, תאריך קבלה ויישוב הם חובה.");
-    if (!validTz(v.tz) && !confirm("ספרת הביקורת של הת\"ז לא תקינה. לשמור בכל זאת?")) return;
-    v.tz = v.tz.padStart(9,"0");
-    const dup = db.patients.find(x => x.tz === v.tz && x.id !== id);
+    if (!v.name || !v.admitted || !v.city) return alert("שם, תאריך קבלה ויישוב הם חובה.");
+    if (v.tz && !validTz(v.tz) && !confirm("ספרת הביקורת של הת\"ז לא תקינה. לשמור בכל זאת?")) return;
+    if (v.tz) v.tz = v.tz.padStart(9,"0");
+    const dup = v.tz && db.patients.find(x => x.tz === v.tz && x.id !== id);
     if (dup) return alert("הת\"ז כבר קיימת אצל " + dup.name + ". מעבר קבוצה עושים מתוך הכרטיס, לא ברישום כפול.");
+    const norm = t => (t||"").replace(/["'׳״.\s]/g,"");
+    const same = db.patients.find(x => x.id !== id && norm(x.name) === norm(v.name));
+    if (same && (!id || norm(p.name) !== norm(v.name)) && !confirm("כבר יש מטופל בשם " + same.name + " (" + [same.address, same.city].filter(Boolean).join(", ") + ").\nאם זה אדם אחר, אשר והוסף לשם סימן מבדיל. להמשיך?")) return;
     if (v.coords) {
       const c = parseCoords(v.coords);
       if (!c) return alert("לא זיהיתי מיקום. הדבק קואורדינטות (32.0853, 34.7818) או קישור מלא מגוגל מפות. קישור מקוצר maps.app.goo.gl לא עובד.");
@@ -425,7 +428,7 @@ function editPatient(id){
     closeDlg(); changed();
   };
   openDlg(h("h2",null, id ? "עריכת פרטים" : "מטופל חדש"),
-    h("div",{class:"grid"}, field("שם",f.name), field("תעודת זהות",f.tz), field("טלפון",f.phone), field("תאריך קבלה",f.admitted),
+    h("div",{class:"grid"}, field("שם פרטי + אות ראשונה של המשפחה",f.name), field("תעודת זהות (לא חובה)",f.tz), field("טלפון",f.phone), field("תאריך קבלה",f.admitted),
       field("כתובת (רחוב ומספר)",f.address), field("יישוב",f.city), field("יחידה",f.unit), field("אח/ות אחראי/ת",f.nurse),
       id ? null : field("קבוצה",cat), id ? null : field("מועד ביקור שתואם (לא חובה)",visit)),
     h("div",{class:"row", style:"margin-bottom:8px"}, btn("📍 אני עכשיו בבית המטופל", () => gps(f.coords), "p")),
@@ -442,7 +445,7 @@ function showPatient(id){
   const cat = catSelect(periodAt(id, today()).category), from = h("input",{type:"date", value:today()});
   const redo = () => { changed(); showPatient(id); };
   openDlg(
-    h("h2",null, p.name + " · " + p.tz),
+    h("h2",null, [p.name, p.tz].filter(Boolean).join(" · ")),
     h("div",{class:"muted"}, [p.address, p.city, p.phone].filter(Boolean).join(" · ") + " · התקבל " + fmt(p.admitted)),
     h("div",{class:"row"}, btn("ערוך פרטים", () => editPatient(id), "s"),
       btn(p.closed ? "החזר למעקב" : "סיום מעקב (שחרור / פטירה / מעבר)", () => {
@@ -606,7 +609,7 @@ function reportRows(month){
       const upTo = [end, today()].sort()[0];
       const next1 = all.find(v => v.status === "planned" && v.date >= today());
       const reported = done.filter(v => v.reported).length;
-      rows.push([
+      rows.push(Object.assign([
         rows.length+1, p.name, p.tz, p.unit || db.settings.unit || "", p.nurse || db.settings.nurse || "", p.city, {date:p.admitted},
         start <= upTo ? dayNum(upTo) - dayNum(start) + 1 : 0,
         new Set(done.map(v => v.date)).size,
@@ -618,7 +621,7 @@ function reportRows(month){
         cat.name,
         cat.rate ? {money:cat.rate * done.length} : "",
         done.length >= (cat.perMonth || 1) ? "הושלמו" : "טרם הושלמו",
-      ]);
+      ], {pid:p.id}));
     });
   }
   return rows;
@@ -629,7 +632,7 @@ function summary(rows){
   const count = (col, idx, val) => ({f: n ? 'COUNTIF(' + range(col) + ',"' + val.replace(/"/g,'""') + '")' : "0", v: rows.filter(r => r[idx] === val).length});
   const items = [
     ["סה\"כ הכנסה", {f: n ? "SUM(" + range("P") + ")" : "0", v: rows.reduce((t,r) => t + (r[15].money||0), 0), money:true}],
-    ["סה\"כ מטופלים", {f: n ? "SUMPRODUCT(1/COUNTIF(" + range("C") + "," + range("C") + "))" : "0", v: new Set(rows.map(r => r[2])).size}],
+    ["סה\"כ מטופלים", {f: n && rows.every(r => r[2]) ? "SUMPRODUCT(1/COUNTIF(" + range("C") + "," + range("C") + "))" : "", v: new Set(rows.map(r => r.pid)).size}],
     ["הושלמו", count("Q",16,"הושלמו")],
     ["טרם הושלמו", count("Q",16,"טרם הושלמו")],
   ];
@@ -661,7 +664,7 @@ function sheetXml(rows){
     const r = i+3, data = rows[i];
     let x = data ? data.map((v,j) => cell(colName(j)+r, v)).join("") : cell("A"+r, i+1) + HEADERS.slice(1).map((_,j) => cell(colName(j+1)+r, "")).join("");
     const sv = side[i+1];
-    if (sv) x += sv.label ? text("R"+r, sv.label, 1) : '<c r="R' + r + '" s="' + (sv.money ? 4 : 2) + '"><f>' + xmlEsc(sv.f) + '</f><v>' + sv.v + '</v></c>';
+    if (sv) x += sv.label ? text("R"+r, sv.label, 1) : '<c r="R' + r + '" s="' + (sv.money ? 4 : 2) + '">' + (sv.f ? '<f>' + xmlEsc(sv.f) + '</f>' : '') + '<v>' + sv.v + '</v></c>';
     out.push('<row r="' + r + '">' + x + '</row>');
   }
   const widths = [7,18,12,12,15,12,13,10,10,22,11,13,12,22,24,10,14,22];
