@@ -260,7 +260,7 @@ function render(){
   for (const [k,t] of [["week","ביקורים"],["patients","מטופלים"],["report","דוח"],["settings","הגדרות"]])
     nav.append(btn(t, () => { go(k); scrollTo(0,0); }, view === k ? "on" : ""));
   if (db.sync) { const b = btn(syncLabel(), async () => { await syncNow(true); render(); }); b.id = "syncBtn"; bar.append(b); }
-  bar.append(btn("🔒 נעל", lock));
+  if (!remembered) bar.append(btn("🔒 נעל", () => lock(true)));
   const app = $("#app"); app.replaceChildren();
   const s = db.settings;
   if (db.patients.length && (!s.lastBackup || addDays(s.lastBackup,7) <= today()))
@@ -539,7 +539,7 @@ function restoreInput(){
       const r = await decrypt(await f.text(), password);
       if (db && !confirm("לדרוס את כל הנתונים הנוכחיים בגיבוי (" + r.db.patients.length + " מטופלים)?")) return;
       const wasSynced = !!db?.sync;
-      db = r.db; cryptoKey = r.key; salt = r.salt; pass = password; takeSnapshot(); touched = Date.now(); changed();
+      db = r.db; cryptoKey = r.key; salt = r.salt; pass = password; strong = password.length >= 12; await remember(); takeSnapshot(); touched = Date.now(); changed();
       if (wasSynced) alert("הסנכרון נותק בגלל השחזור. חבר מחדש בהגדרות.");
     } catch { alert("הקובץ פגום או שהסיסמה שגויה."); }
   }});
@@ -854,7 +854,7 @@ async function syncNow(manual){
       let keyDiffers = false;
       if (remote) {
         if (remote.s64 !== b64(salt)) {
-          if ((remote.db.keyM||0) >= (db.keyM||0)) { cryptoKey = remote.key; salt = remote.salt; } else keyDiffers = true;
+          if ((remote.db.keyM||0) >= (db.keyM||0)) { cryptoKey = remote.key; salt = remote.salt; if (pass) strong = pass.length >= 12; if (remembered) await remember(); } else keyDiffers = true;
         }
         const merged = merge(payload(db), remote.db);
         if (dataSig(merged) !== dataSig(db)) {
@@ -888,7 +888,7 @@ async function connectSync(repo, token){
   try {
     await checkRepo(cfg);
     const {blob} = await pull(cfg);
-    if (!blob && pass.length < 12) throw fail("לשמירה בשרת צריך סיסמה של 12 תווים לפחות. לחץ קודם על \"החלף סיסמה\".");
+    if (!blob && !(pass ? pass.length >= 12 : strong)) throw fail("לשמירה בשרת צריך סיסמה של 12 תווים לפחות. לחץ קודם על \"החלף סיסמה\".");
     db.sync = cfg; await persist(); render(); await syncNow(true);
   } catch (e) { alert(e.known ? e.message : "אין חיבור לשרת."); }
 }
@@ -902,6 +902,7 @@ async function joinSync(repo, token, password){
     const r = await openRemote(blob, password);
     if (!r) throw fail("סיסמה שגויה.");
     db = {...r.db, sync:cfg}; cryptoKey = r.key; salt = r.salt; pass = password;
+    strong = password.length >= 12; await remember();
     takeSnapshot(); touched = Date.now(); view = "week"; plan = null; await persist(); render(); scheduleSync(0);
   } catch (e) { alert(e.known ? e.message : "אין חיבור לשרת."); }
 }
@@ -922,7 +923,10 @@ function syncCard(){
          h("div",{class:"row"}, btn("סנכרן עכשיו", async () => { await syncNow(true); render(); }, "p"),
            btn("נתק", () => { if (confirm("לנתק מהשרת? הנתונים יישארו במכשיר ובשרת.")) { delete db.sync; setStatus(""); persist(); render(); } }))]
       : syncForm(false),
-    h("div",{style:"margin-top:10px"}, btn("החלף סיסמה", changePassword, "s")));
+    h("label",{style:"margin-top:12px"}, h("input",{type:"checkbox", checked:remembered, onchange:async e => {
+      if (e.target.checked) await remember(); else await forget(); render();
+    }}), " אל תבקש סיסמה במכשיר הזה"),
+    h("div",{style:"margin-top:4px"}, btn("החלף סיסמה", changePassword, "s")));
 }
 async function changePassword(){
   const a = await askPassword("סיסמה חדשה (12 תווים לפחות)"); if (a === null) return;
@@ -931,16 +935,50 @@ async function changePassword(){
   if (a !== b) return alert("הסיסמאות לא זהות.");
   keyCache.set(b64(salt), cryptoKey);
   salt = crypto.getRandomValues(new Uint8Array(16)); cryptoKey = await deriveKey(a, salt); pass = a;
-  db.keyM = Date.now(); await save(); alert("הסיסמה הוחלפה. גיבויים ישנים נפתחים עדיין בסיסמה הישנה.");
+  db.keyM = Date.now(); strong = true; if (remembered) await remember(); await save(); alert("הסיסמה הוחלפה. גיבויים ישנים נפתחים עדיין בסיסמה הישנה.");
 }
 window.addEventListener("online", () => scheduleSync(0));
 document.addEventListener("visibilitychange", () => { if (!document.hidden) scheduleSync(500); });
 setInterval(() => { if (!document.hidden) syncNow(false); }, 120000);
 
+/* ---------- "זכור את המכשיר": המפתח נשמר כאן (לא ניתן לחילוץ), הנתונים נשארים מוצפנים ---------- */
+let remembered = false, strong = false;
+function idb(mode, fn){
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("homeVisits", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("k");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const tx = open.result.transaction("k", mode), req = fn(tx.objectStore("k"));
+      tx.oncomplete = () => { open.result.close(); resolve(req.result); };
+      tx.onerror = () => reject(tx.error);
+    };
+  });
+}
+async function remember(){
+  try { await idb("readwrite", st => st.put({key:cryptoKey, salt, strong}, "device")); remembered = true; }
+  catch { remembered = false; }
+}
+async function forget(){ remembered = false; try { await idb("readwrite", st => st.delete("device")); } catch {} }
+async function autoUnlock(){
+  const blob = localStorage.getItem(KEY); if (!blob) return;
+  try {
+    const d = await idb("readonly", st => st.get("device")); if (!d || db) return;
+    const o = JSON.parse(blob);
+    const plain = await crypto.subtle.decrypt({name:"AES-GCM", iv:unb64(o.iv)}, d.key, unb64(o.data));
+    if (db) return;
+    db = JSON.parse(new TextDecoder().decode(plain)); cryptoKey = d.key; salt = unb64(o.salt); strong = d.strong; remembered = true;
+    keyCache.set(o.salt, cryptoKey); takeSnapshot(); touched = Date.now(); view = "week"; plan = null;
+    if ($("#dlg").open) closeDlg();
+    render(); scheduleSync(0);
+  } catch { /* המפתח לא מתאים: נשארים במסך הכניסה */ }
+}
+
 /* ---------- נעילה ---------- */
 function renderLock(){
   const exists = !!localStorage.getItem(KEY);
   const p1 = h("input",{type:"password", autocomplete:"off"}), p2 = h("input",{type:"password", autocomplete:"off"});
+  const keep = h("input",{type:"checkbox", checked:true});
   const submit = async e => {
     e.preventDefault();
     try {
@@ -955,7 +993,8 @@ function renderLock(){
         cryptoKey = await deriveKey(p1.value, salt);
         db = emptyDb(); await persist(); navigator.storage?.persist?.();
       }
-      pass = p1.value; keyCache.set(b64(salt), cryptoKey); takeSnapshot();
+      pass = p1.value; strong = p1.value.length >= 12; keyCache.set(b64(salt), cryptoKey); takeSnapshot();
+      if (keep.checked) await remember(); else await forget();
       touched = Date.now(); view = "week"; plan = null; render(); scheduleSync(0);
     } catch { alert("סיסמה שגויה."); }
   };
@@ -965,12 +1004,14 @@ function renderLock(){
       "iPhone: ב-Safari ← שיתוף ← הוסף למסך הבית. Android: ב-Chrome ← תפריט ⋮ ← הוסף למסך הבית / התקן. אחר כך פתח מהאייקון.") : null,
     exists ? null : h("div",{class:"warn"},"אין שחזור סיסמה. אם תשכח אותה, הנתונים אבודים."),
     field("סיסמה",p1), exists ? null : field("אימות סיסמה",p2),
+    h("label",null, keep, " אל תבקש סיסמה במכשיר הזה"),
     h("button",{class:"p"}, exists ? "פתח" : "צור"),
     exists ? null : h("div",{style:"margin-top:16px"}, field("יש לך כבר קובץ גיבוי? שחזר ממנו", restoreInput()),
       h("details",null, h("summary",null,"יש לך כבר נתונים בשרת? התחבר"), syncForm(true)))));
 }
-async function lock(){
+async function lock(forgetDevice){
   await saving;
+  if (forgetDevice) await forget();
   db = cryptoKey = salt = plan = pass = snapshot = null; search = "";
   keyCache.clear(); clearTimeout(syncTimer); syncStatus = "";
   if ($("#dlg").open) closeDlg();
@@ -979,7 +1020,7 @@ async function lock(){
 }
 /* טיימרים נעצרים ברקע בטלפון, ולכן בודקים לפי השעון */
 let touched = Date.now();
-function checkIdle(){ if (db && Date.now() - touched > (db.settings.lockMin || 15)*60000) lock(); }
+function checkIdle(){ if (db && !remembered && Date.now() - touched > (db.settings.lockMin || 15)*60000) lock(); }
 for (const ev of ["pointerdown","keydown","input"]) document.addEventListener(ev, () => { checkIdle(); touched = Date.now(); }, true);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) checkIdle(); });
 setInterval(checkIdle, 30000);
@@ -988,6 +1029,7 @@ if ("serviceWorker" in navigator && location.protocol.startsWith("http")) naviga
 /* שני חלונות פתוחים היו דורסים זה את זה */
 window.addEventListener("storage", e => { if (e.key === KEY && db) { alert("הנתונים השתנו בחלון אחר. החלון הזה ננעל."); db = null; lock(); } });
 render();
+autoUnlock();
 </script>
 </body>
 </html>
