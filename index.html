@@ -7,8 +7,8 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="ביקורי בית">
-<!-- חוסם כל תקשורת רשת מהדף: המידע לא יכול לצאת מהמכשיר -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; manifest-src 'self'; img-src 'self'; worker-src 'self'">
+<!-- הדף יכול לתקשר רק עם api.github.com (לסנכרון), ונשלח לשם רק קובץ מוצפן -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; manifest-src 'self'; img-src 'self'; worker-src 'self'; connect-src https://api.github.com">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <title>ביקורי בית</title>
@@ -83,9 +83,9 @@ async function deriveKey(pass, s){
   const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
   return crypto.subtle.deriveKey({name:"PBKDF2", salt:s, iterations:310000, hash:"SHA-256"}, base, {name:"AES-GCM", length:256}, false, ["encrypt","decrypt"]);
 }
-async function encrypt(){
+async function encrypt(obj = db){
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const data = await crypto.subtle.encrypt({name:"AES-GCM", iv}, cryptoKey, new TextEncoder().encode(JSON.stringify(db)));
+  const data = await crypto.subtle.encrypt({name:"AES-GCM", iv}, cryptoKey, new TextEncoder().encode(JSON.stringify(obj)));
   return JSON.stringify({v:1, salt:b64(salt), iv:b64(iv), data:b64(data)});
 }
 async function decrypt(blob, pass){
@@ -94,11 +94,12 @@ async function decrypt(blob, pass){
   return {db: JSON.parse(new TextDecoder().decode(plain)), key:k, salt:s};
 }
 let saving = Promise.resolve();
-function save(){
+function persist(){
   saving = saving.then(async () => { if (db) localStorage.setItem(KEY, await encrypt()); })
     .catch(e => alert("השמירה נכשלה! אל תסגור את החלון, ובצע גיבוי. " + e.message));
   return saving;
 }
+function save(){ stamp(); persist(); scheduleSync(); return saving; }
 
 /* ---------- עזרי ממשק (טקסט בלבד, ללא innerHTML) ---------- */
 function h(tag, attrs, ...kids){
@@ -258,6 +259,7 @@ function render(){
   if (!db) return renderLock();
   for (const [k,t] of [["week","ביקורים"],["patients","מטופלים"],["report","דוח"],["settings","הגדרות"]])
     nav.append(btn(t, () => { go(k); scrollTo(0,0); }, view === k ? "on" : ""));
+  if (db.sync) { const b = btn(syncLabel(), async () => { await syncNow(true); render(); }); b.id = "syncBtn"; bar.append(b); }
   bar.append(btn("🔒 נעל", lock));
   const app = $("#app"); app.replaceChildren();
   const s = db.settings;
@@ -521,6 +523,7 @@ function renderSettings(app){
   app.append(h("div",{class:"card"}, h("h2",null,"ברירות מחדל למטופל חדש"),
     h("div",{class:"grid"}, [["unit","יחידה"],["nurse","אח/ות אחראי/ת"]].map(([k,t]) =>
       field(t, h("input",{value:s[k]||"", onchange:e => { s[k] = e.target.value.trim(); changed(); }}))))));
+  app.append(syncCard());
   const file = restoreInput();
   app.append(h("div",{class:"card"}, h("h2",null,"גיבוי"),
     h("div",{class:"muted"}, "הגיבוי מוצפן באותה סיסמה. גיבוי אחרון: " + (fmt(s.lastBackup) || "אף פעם")),
@@ -531,11 +534,13 @@ function renderSettings(app){
 function restoreInput(){
   return h("input",{type:"file", onchange:async e => {
     const f = e.target.files[0]; if (!f) return;
-    const pass = await askPassword("סיסמת הגיבוי"); if (pass === null) return;
+    const password = await askPassword("סיסמת הגיבוי"); if (password === null) return;
     try {
-      const r = await decrypt(await f.text(), pass);
+      const r = await decrypt(await f.text(), password);
       if (db && !confirm("לדרוס את כל הנתונים הנוכחיים בגיבוי (" + r.db.patients.length + " מטופלים)?")) return;
-      db = r.db; cryptoKey = r.key; salt = r.salt; touched = Date.now(); changed();
+      const wasSynced = !!db?.sync;
+      db = r.db; cryptoKey = r.key; salt = r.salt; pass = password; takeSnapshot(); touched = Date.now(); changed();
+      if (wasSynced) alert("הסנכרון נותק בגלל השחזור. חבר מחדש בהגדרות.");
     } catch { alert("הקובץ פגום או שהסיסמה שגויה."); }
   }});
 }
@@ -553,7 +558,7 @@ async function deliver(blob, name){
 async function backup(){
   const prev = db.settings.lastBackup;
   db.settings.lastBackup = today();
-  const blob = new Blob([await encrypt()],{type:"application/json"});
+  const blob = new Blob([await encrypt(payload(db))],{type:"application/json"});
   if (await deliver(blob, "home-visits-" + today() + ".hvbak")) await save();
   else db.settings.lastBackup = prev;
   render();
@@ -563,10 +568,12 @@ function askPassword(title){
   return new Promise(resolve => {
     const input = h("input",{type:"password"});
     let done = false;
-    const finish = v => { if (done) return; done = true; closeDlg(); resolve(v); };
+    /* אירוע close מגיע באיחור; אם כבר נפתח חלון חדש, מתעלמים ממנו */
+    const onClose = () => { if (!$("#dlg").open) finish(null); };
+    const finish = v => { if (done) return; done = true; $("#dlg").removeEventListener("close", onClose); closeDlg(); resolve(v); };
     openDlg(h("h2",null,title), h("form",{onsubmit:e => { e.preventDefault(); finish(input.value); }},
       input, h("div",{class:"row", style:"margin-top:10px"}, h("button",{class:"p"},"אישור"), btn("ביטול", () => finish(null)))));
-    $("#dlg").addEventListener("close", () => finish(null), {once:true});
+    $("#dlg").addEventListener("close", onClose);
   });
 }
 
@@ -727,6 +734,209 @@ function renderReport(app){
       h("table",null, HEADERS.map((t,i) => h("tr",null, h("th",null,t), h("td",null,show(r[i])))))))));
 }
 
+/* ---------- סנכרון עם מאגר פרטי ב-GitHub. לשרת נשלח רק מידע מוצפן ---------- */
+const API = "https://api.github.com", DATA_FILE = "data.hvbak", LISTS = ["patients","periods","visits"];
+let pass = null, snapshot = null, syncTimer = null, syncing = false, again = false, syncStatus = "";
+const keyCache = new Map();
+
+const canon = o => JSON.stringify(o, (k,v) => v && typeof v === "object" && !Array.isArray(v)
+  ? Object.fromEntries(Object.keys(v).sort().map(x => [x, v[x]])) : v);
+const recSig = r => canon({...r, m:undefined});
+const setSig = st => canon({...st, lastBackup:undefined});
+const byId = l => [...l].sort((a,b) => a.id < b.id ? -1 : 1);
+/* מה נשלח לשרת ולגיבוי: בלי פרטי החיבור */
+const payload = d => ({...d, sync:undefined});
+const dataSig = d => canon({lists:LISTS.map(k => byId(d[k])), deleted:d.deleted||{}, categories:d.categories, settings:setSig(d.settings),
+  m:[d.settingsM||0, d.categoriesM||0, d.keyM||0]});
+
+function takeSnapshot(){
+  snapshot = {rec:new Map(LISTS.flatMap(k => db[k].map(r => [r.id, recSig(r)]))), settings:setSig(db.settings), categories:canon(db.categories)};
+}
+/* מסמן מתי כל רשומה השתנתה או נמחקה, כדי שאפשר יהיה למזג שני מכשירים */
+function stamp(){
+  if (!db || !snapshot) return;
+  const now = Date.now(), seen = new Set();
+  db.deleted ||= {};
+  for (const k of LISTS) for (const r of db[k]) { seen.add(r.id); if (snapshot.rec.get(r.id) !== recSig(r)) r.m = now; }
+  for (const id of snapshot.rec.keys()) if (!seen.has(id)) db.deleted[id] = now;
+  if (snapshot.settings !== setSig(db.settings)) db.settingsM = now;
+  if (snapshot.categories !== canon(db.categories)) db.categoriesM = now;
+  takeSnapshot();
+}
+/* הרשומה החדשה מנצחת; בתיקו - זו שבשרת */
+function merge(local, remote){
+  const deleted = {...local.deleted};
+  for (const [id,t] of Object.entries(remote.deleted||{})) deleted[id] = Math.max(t, deleted[id]||0);
+  const out = {...local, deleted};
+  for (const k of LISTS) {
+    const map = new Map(local[k].map(r => [r.id, r]));
+    for (const r of remote[k]) { const l = map.get(r.id); if (!l || (r.m||0) >= (l.m||0)) map.set(r.id, r); }
+    out[k] = byId([...map.values()].filter(r => !(deleted[r.id] && deleted[r.id] >= (r.m||0))));
+  }
+  /* שני מכשירים שאישרו את אותה תוכנית לא יוצרים ביקור כפול */
+  const auto = v => v.auto && v.status === "planned" && !v.note && !v.lab;
+  const taken = new Set(out.visits.filter(v => !auto(v) && v.status !== "cancelled").map(v => v.patientId + v.date));
+  out.visits = out.visits.filter(v => { if (!auto(v)) return true; const key = v.patientId + v.date;
+    if (taken.has(key)) { deleted[v.id] = Date.now(); return false; } taken.add(key); return true; });
+  if ((remote.settingsM||0) >= (local.settingsM||0)) { out.settings = {...remote.settings, lastBackup:local.settings.lastBackup}; out.settingsM = remote.settingsM; }
+  if ((remote.categoriesM||0) >= (local.categoriesM||0)) { out.categories = remote.categories; out.categoriesM = remote.categoriesM; }
+  out.keyM = Math.max(local.keyM||0, remote.keyM||0);
+  return out;
+}
+
+function gh(cfg, path, opts = {}){
+  return fetch(API + "/repos/" + cfg.repo + path, {method:opts.method, body:opts.body, cache:"no-store",
+    headers:{Authorization:"Bearer " + cfg.token, Accept:opts.raw ? "application/vnd.github.raw+json" : "application/vnd.github+json"}});
+}
+const fail = msg => Object.assign(new Error(msg), {known:true});
+function httpFail(r){
+  return fail(r.status === 401 ? "המפתח (token) שגוי או שפג תוקפו." : r.status === 403 ? "למפתח אין הרשאת כתיבה (Contents: Read and write), או שחרגת ממגבלת הבקשות."
+    : r.status === 404 ? "המאגר לא נמצא, או שלמפתח אין גישה אליו." : "שגיאת שרת " + r.status);
+}
+async function checkRepo(cfg){
+  if (!/^[\w.-]+\/[\w.-]+$/.test(cfg.repo) || !cfg.token) throw fail("מלא שם מאגר (משתמש/מאגר) ומפתח.");
+  const r = await gh(cfg, "");
+  if (!r.ok) throw httpFail(r);
+  if ((await r.json()).private !== true) throw fail("המאגר ציבורי! נתוני מטופלים נשמרים רק במאגר פרטי.");
+}
+async function pull(cfg){
+  const r = await gh(cfg, "/contents/" + DATA_FILE);
+  if (r.status === 404) return {blob:null, sha:undefined};
+  if (!r.ok) throw httpFail(r);
+  const j = await r.json();
+  if (j.encoding === "base64" && j.content) return {blob:atob(j.content.replace(/\s/g,"")), sha:j.sha};
+  const raw = await gh(cfg, "/contents/" + DATA_FILE, {raw:true});
+  if (!raw.ok) throw httpFail(raw);
+  return {blob:await raw.text(), sha:j.sha};
+}
+async function openRemote(blob, password){
+  try {
+    const o = JSON.parse(blob), s64 = o.salt;
+    const key = keyCache.get(s64) || (password ? await deriveKey(password, unb64(s64)) : null);
+    if (!key) return null;
+    const plain = await crypto.subtle.decrypt({name:"AES-GCM", iv:unb64(o.iv)}, key, unb64(o.data));
+    keyCache.set(s64, key);
+    return {db:JSON.parse(new TextDecoder().decode(plain)), key, salt:unb64(s64), s64};
+  } catch { return null; }
+}
+
+function setStatus(t){ syncStatus = t; const b = $("#syncBtn"); if (b) b.textContent = syncLabel(); }
+const syncLabel = () => syncStatus === "ok" ? "☁ ✓" : syncStatus === "busy" ? "☁ …" : syncStatus ? "☁ ⚠" : "☁";
+function scheduleSync(ms = 3000){
+  if (!db?.sync) return;
+  clearTimeout(syncTimer); syncTimer = setTimeout(() => syncNow(false), ms);
+}
+async function syncNow(manual){
+  if (!db?.sync) return;
+  if (syncing) { again = true; return; }
+  if ($("#dlg").open) return scheduleSync(10000); /* לא מחליפים נתונים מתחת לטופס פתוח */
+  syncing = true; setStatus("busy");
+  let session = db, redraw = false;
+  try {
+    for (let attempt = 0; ; attempt++) {
+      if (attempt === 3) throw fail("המאגר משתנה כל הזמן. נסה שוב.");
+      const cfg = session.sync, {blob, sha} = await pull(cfg);
+      if (db !== session) return;
+      let remote = null;
+      if (blob) {
+        remote = await openRemote(blob, pass);
+        if (!remote && manual) {
+          const p = await askPassword("סיסמת הנתונים שבשרת");
+          if (p === null || db !== session) return setStatus("password");
+          remote = await openRemote(blob, p);
+          if (remote) { pass = p; alert("מעכשיו הסיסמה במכשיר הזה היא סיסמת השרת."); }
+        }
+        if (!remote) throw fail("הסיסמה בשרת שונה מהסיסמה כאן. לחץ על ☁ והזן את סיסמת השרת.");
+      }
+      if (db !== session) return;
+      if ($("#dlg").open) { again = true; return setStatus(""); }
+      stamp();
+      let keyDiffers = false;
+      if (remote) {
+        if (remote.s64 !== b64(salt)) {
+          if ((remote.db.keyM||0) >= (db.keyM||0)) { cryptoKey = remote.key; salt = remote.salt; } else keyDiffers = true;
+        }
+        const merged = merge(payload(db), remote.db);
+        if (dataSig(merged) !== dataSig(db)) {
+          db = session = {...merged, sync:db.sync}; takeSnapshot(); plan = null; redraw = true;
+        }
+        await persist();
+      }
+      if (!remote || keyDiffers || dataSig(db) !== dataSig(remote.db)) {
+        const body = await encrypt(payload(db));
+        if (db !== session) return;
+        const r = await gh(cfg, "/contents/" + DATA_FILE, {method:"PUT", body:JSON.stringify({message:"sync", content:btoa(body), sha})});
+        if (r.status === 409 || r.status === 422) continue; /* מכשיר אחר כתב בינתיים - ממזגים שוב */
+        if (!r.ok) throw httpFail(r);
+      }
+      break;
+    }
+    if (db !== session) return;
+    db.sync.last = new Date().toLocaleString("he-IL"); await persist(); setStatus("ok");
+  } catch (e) {
+    setStatus(e.known ? e.message : "אין חיבור. הנתונים שמורים במכשיר ויסונכרנו כשתהיה רשת.");
+    if (manual) alert(syncStatus);
+  } finally {
+    syncing = false;
+    if (db && redraw && !$("#dlg").open) render();
+    if (again) { again = false; scheduleSync(); }
+  }
+}
+
+async function connectSync(repo, token){
+  const cfg = {repo:repo.trim(), token:token.trim()};
+  try {
+    await checkRepo(cfg);
+    const {blob} = await pull(cfg);
+    if (!blob && pass.length < 12) throw fail("לשמירה בשרת צריך סיסמה של 12 תווים לפחות. לחץ קודם על \"החלף סיסמה\".");
+    db.sync = cfg; await persist(); render(); await syncNow(true);
+  } catch (e) { alert(e.known ? e.message : "אין חיבור לשרת."); }
+}
+/* מכשיר חדש: מושכים את כל הנתונים מהשרת */
+async function joinSync(repo, token, password){
+  const cfg = {repo:repo.trim(), token:token.trim()};
+  try {
+    await checkRepo(cfg);
+    const {blob} = await pull(cfg);
+    if (!blob) throw fail("אין עדיין נתונים בשרת. חבר קודם את הטלפון.");
+    const r = await openRemote(blob, password);
+    if (!r) throw fail("סיסמה שגויה.");
+    db = {...r.db, sync:cfg}; cryptoKey = r.key; salt = r.salt; pass = password;
+    takeSnapshot(); touched = Date.now(); view = "week"; plan = null; await persist(); render(); scheduleSync(0);
+  } catch (e) { alert(e.known ? e.message : "אין חיבור לשרת."); }
+}
+const defaultRepo = () => location.hostname.endsWith(".github.io") ? location.hostname.split(".")[0] + "/home-visits-data" : "";
+function syncForm(withPassword){
+  const repo = h("input",{dir:"ltr", value:defaultRepo(), placeholder:"user/home-visits-data", autocapitalize:"off"});
+  const token = h("input",{type:"password", dir:"ltr", autocomplete:"off"});
+  const password = h("input",{type:"password", autocomplete:"off"});
+  return h("div",null, field("מאגר פרטי ב-GitHub",repo), field("מפתח גישה (token)",token),
+    withPassword ? field("סיסמת התוכנה (כמו בטלפון)",password) : null,
+    btn("חבר", () => withPassword ? joinSync(repo.value, token.value, password.value) : connectSync(repo.value, token.value), "p"));
+}
+function syncCard(){
+  const c = db.sync;
+  return h("div",{class:"card"}, h("h2",null,"שרת: גישה מכל מקום"),
+    c ? [h("div",{class:"muted"}, c.repo + " · סנכרון אחרון: " + (c.last || "עדיין לא")),
+         syncStatus && syncStatus !== "ok" && syncStatus !== "busy" ? h("div",{class:"warn"}, syncStatus) : null,
+         h("div",{class:"row"}, btn("סנכרן עכשיו", async () => { await syncNow(true); render(); }, "p"),
+           btn("נתק", () => { if (confirm("לנתק מהשרת? הנתונים יישארו במכשיר ובשרת.")) { delete db.sync; setStatus(""); persist(); render(); } }))]
+      : syncForm(false),
+    h("div",{style:"margin-top:10px"}, btn("החלף סיסמה", changePassword, "s")));
+}
+async function changePassword(){
+  const a = await askPassword("סיסמה חדשה (12 תווים לפחות)"); if (a === null) return;
+  if (a.length < 12) return alert("קצרה מדי. נדרשים 12 תווים לפחות.");
+  const b = await askPassword("שוב, לאימות"); if (b === null) return;
+  if (a !== b) return alert("הסיסמאות לא זהות.");
+  keyCache.set(b64(salt), cryptoKey);
+  salt = crypto.getRandomValues(new Uint8Array(16)); cryptoKey = await deriveKey(a, salt); pass = a;
+  db.keyM = Date.now(); await save(); alert("הסיסמה הוחלפה. גיבויים ישנים נפתחים עדיין בסיסמה הישנה.");
+}
+window.addEventListener("online", () => scheduleSync(0));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) scheduleSync(500); });
+setInterval(() => { if (!document.hidden) syncNow(false); }, 120000);
+
 /* ---------- נעילה ---------- */
 function renderLock(){
   const exists = !!localStorage.getItem(KEY);
@@ -743,9 +953,10 @@ function renderLock(){
         if (p1.value !== p2.value) return alert("הסיסמאות לא זהות.");
         salt = crypto.getRandomValues(new Uint8Array(16));
         cryptoKey = await deriveKey(p1.value, salt);
-        db = emptyDb(); await save(); navigator.storage?.persist?.();
+        db = emptyDb(); await persist(); navigator.storage?.persist?.();
       }
-      touched = Date.now(); view = "week"; plan = null; render();
+      pass = p1.value; keyCache.set(b64(salt), cryptoKey); takeSnapshot();
+      touched = Date.now(); view = "week"; plan = null; render(); scheduleSync(0);
     } catch { alert("סיסמה שגויה."); }
   };
   $("#app").replaceChildren(h("form",{class:"card", style:"max-width:380px;margin:40px auto", onsubmit:submit},
@@ -755,11 +966,13 @@ function renderLock(){
     exists ? null : h("div",{class:"warn"},"אין שחזור סיסמה. אם תשכח אותה, הנתונים אבודים."),
     field("סיסמה",p1), exists ? null : field("אימות סיסמה",p2),
     h("button",{class:"p"}, exists ? "פתח" : "צור"),
-    exists ? null : h("div",{style:"margin-top:16px"}, field("יש לך כבר קובץ גיבוי? שחזר ממנו", restoreInput()))));
+    exists ? null : h("div",{style:"margin-top:16px"}, field("יש לך כבר קובץ גיבוי? שחזר ממנו", restoreInput()),
+      h("details",null, h("summary",null,"יש לך כבר נתונים בשרת? התחבר"), syncForm(true)))));
 }
 async function lock(){
   await saving;
-  db = cryptoKey = salt = plan = null; search = "";
+  db = cryptoKey = salt = plan = pass = snapshot = null; search = "";
+  keyCache.clear(); clearTimeout(syncTimer); syncStatus = "";
   if ($("#dlg").open) closeDlg();
   $("#dlg").replaceChildren();
   render();
