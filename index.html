@@ -1,0 +1,780 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14506b">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="ביקורי בית">
+<!-- חוסם כל תקשורת רשת מהדף: המידע לא יכול לצאת מהמכשיר -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; manifest-src 'self'; img-src 'self'; worker-src 'self'">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>ביקורי בית</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,"Segoe UI",Arial,sans-serif;background:#f4f6f8;color:#1c2630;font-size:16px;-webkit-text-size-adjust:100%}
+header{background:#14506b;color:#fff;padding:calc(8px + env(safe-area-inset-top)) 14px 8px;display:flex;gap:8px;align-items:center;position:sticky;top:0;z-index:2}
+header h1{font-size:18px;margin:0;margin-inline-end:auto}
+nav{position:fixed;bottom:0;inset-inline:0;display:flex;background:#fff;border-top:1px solid #dde4e9;padding:6px 6px calc(6px + env(safe-area-inset-bottom));gap:4px;z-index:2}
+nav:empty{display:none}
+nav button{flex:1;border:0;font-size:14px;padding:6px 2px}
+main{max-width:720px;margin:auto;padding:10px 10px calc(90px + env(safe-area-inset-bottom))}
+button,a.btn{font:inherit;display:inline-flex;align-items:center;justify-content:center;min-height:44px;border:1px solid #9db0bd;background:#fff;color:#14506b;border-radius:10px;padding:6px 14px;cursor:pointer;text-decoration:none;touch-action:manipulation}
+button.p,a.btn.p{background:#14506b;color:#fff;border-color:#14506b}
+button.on{background:#ffd866;color:#1c2630}
+button.s,a.btn.s{min-height:40px;padding:4px 12px;font-size:14px}
+input,select,textarea{font:inherit;min-height:44px;padding:8px;border:1px solid #b8c4cc;border-radius:10px;width:100%;background:#fff;color:inherit}
+input[type=checkbox]{width:22px;min-height:22px;height:22px;vertical-align:middle}
+label{display:block;font-size:14px;color:#52646f;margin-bottom:10px}
+.card{background:#fff;border:1px solid #dde4e9;border-radius:14px;padding:12px;margin-bottom:10px}
+.card h2{font-size:17px;margin:0 0 8px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0 12px}
+.item{border-top:1px solid #edf1f3;padding:10px 0}
+.item:first-of-type{border-top:0}
+.muted{color:#5c6e79;font-size:14px}
+.tag{display:inline-block;font-size:13px;border-radius:20px;padding:2px 9px;background:#e7eef2}
+.tag.sug{background:#fff1c2}.tag.done{background:#d5f0da}.tag.late{background:#fbd9d9}
+.warn{background:#fff6da;border:1px solid #edd484;border-radius:12px;padding:10px 12px;margin-bottom:10px}
+table{width:100%;border-collapse:collapse}
+td,th{text-align:right;padding:6px 4px;border-bottom:1px solid #edf1f3;vertical-align:top}
+summary{cursor:pointer;min-height:40px;padding:6px 0}
+dialog{border:0;border-radius:14px;padding:16px;width:min(640px,100vw);max-width:100vw;max-height:92dvh;box-shadow:0 10px 40px #0005}
+a{color:#14506b}
+@media (max-width:640px){dialog{margin:auto 0 0;border-radius:16px 16px 0 0;padding-bottom:calc(16px + env(safe-area-inset-bottom))}}
+</style>
+</head>
+<body>
+<header id="bar"></header>
+<main id="app"></main>
+<nav id="nav"></nav>
+<dialog id="dlg"></dialog>
+<script>
+"use strict";
+const KEY = "homeVisits.v1";
+const DAY_NAMES = ["ראשון","שני","שלישי","רביעי","חמישי","שישי","שבת"];
+const STATUS = {planned:"מתוכנן", done:"בוצע", cancelled:"בוטל"};
+
+/* ---------- תאריכים ---------- */
+const iso = d => d.toISOString().slice(0,10);
+const toDate = s => new Date(s + "T12:00:00Z");
+const addDays = (s,n) => { const d = toDate(s); d.setUTCDate(d.getUTCDate()+n); return iso(d); };
+const today = () => { const d = new Date(); return iso(new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), 12))); };
+const weekStartOf = s => addDays(s, -toDate(s).getUTCDay());
+const fmt = s => s ? s.split("-").reverse().join("/") : "";
+
+/* ---------- נתונים והצפנה ---------- */
+function emptyDb(){
+  return { patients:[], periods:[], visits:[],
+    settings:{ perDay:6, workDays:[0,1,2,3,4], startTime:"08:30", visitMin:45, radiusKm:8, lockMin:15, home:"", lastBackup:"" },
+    categories:[
+      {id:"once", name:"חד פעמי", perMonth:0},
+      {id:"chf", name:"אי ספיקת לב / סיעוד מורכב", perMonth:4},
+      {id:"hospice", name:"הוספיס / דמנציה", perMonth:4},
+      {id:"homebound", name:"מרותק בית", perMonth:1} ] };
+}
+let db = null, cryptoKey = null, salt = null;
+const uid = () => crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2);
+const b64 = u => { let s=""; for (const c of new Uint8Array(u)) s += String.fromCharCode(c); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function deriveKey(pass, s){
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({name:"PBKDF2", salt:s, iterations:310000, hash:"SHA-256"}, base, {name:"AES-GCM", length:256}, false, ["encrypt","decrypt"]);
+}
+async function encrypt(){
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({name:"AES-GCM", iv}, cryptoKey, new TextEncoder().encode(JSON.stringify(db)));
+  return JSON.stringify({v:1, salt:b64(salt), iv:b64(iv), data:b64(data)});
+}
+async function decrypt(blob, pass){
+  const o = JSON.parse(blob), s = unb64(o.salt), k = await deriveKey(pass, s);
+  const plain = await crypto.subtle.decrypt({name:"AES-GCM", iv:unb64(o.iv)}, k, unb64(o.data));
+  return {db: JSON.parse(new TextDecoder().decode(plain)), key:k, salt:s};
+}
+let saving = Promise.resolve();
+function save(){
+  saving = saving.then(async () => { if (db) localStorage.setItem(KEY, await encrypt()); })
+    .catch(e => alert("השמירה נכשלה! אל תסגור את החלון, ובצע גיבוי. " + e.message));
+  return saving;
+}
+
+/* ---------- עזרי ממשק (טקסט בלבד, ללא innerHTML) ---------- */
+function h(tag, attrs, ...kids){
+  const el = document.createElement(tag);
+  for (const [k,v] of Object.entries(attrs||{})) {
+    if (v === false || v == null) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "value") el.dataset.value = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  el.append(...kids.flat(Infinity).filter(x => x !== null && x !== false && x !== undefined));
+  if (el.dataset.value !== undefined) el.value = el.dataset.value;
+  return el;
+}
+const $ = s => document.querySelector(s);
+const field = (label, input) => h("label", null, label, input);
+const btn = (text, fn, cls) => h("button", {type:"button", class:cls, onclick:fn}, text);
+function openDlg(...content){ const d = $("#dlg"); d.replaceChildren(...content.flat()); if (!d.open) d.showModal(); }
+const closeDlg = () => $("#dlg").close();
+
+/* ---------- לוגיקה ---------- */
+const patient = id => db.patients.find(p => p.id === id);
+const category = id => db.categories.find(c => c.id === id);
+const periodsOf = pid => db.periods.filter(x => x.patientId === pid).sort((a,b) => a.from.localeCompare(b.from));
+function periodAt(pid, date){
+  const l = periodsOf(pid);
+  return l.filter(x => x.from <= date).pop() || l[0];
+}
+const visitsOf = pid => db.visits.filter(v => v.patientId === pid).sort((a,b) => a.date.localeCompare(b.date));
+const isActive = (p, date) => !p.closed || p.closed > date;
+
+function parseCoords(text){
+  if (!text) return null;
+  const s = decodeURIComponentSafe(text.trim());
+  const m = s.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/) || s.match(/[?&](?:q|query|ll|destination)=(-?\d+\.\d+),\s*(-?\d+\.\d+)/)
+         || s.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/) || s.match(/^\(?(-?\d+\.\d+)\s*[, ]\s*(-?\d+\.\d+)\)?$/);
+  if (!m) return null;
+  const lat = +m[1], lon = +m[2];
+  return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? {lat, lon} : null;
+}
+function decodeURIComponentSafe(s){ try { return decodeURIComponent(s); } catch { return s; } }
+
+function km(a, b){
+  const R = 6371, rad = x => x*Math.PI/180;
+  const x = Math.sin(rad(b.lat-a.lat)/2)**2 + Math.cos(rad(a.lat))*Math.cos(rad(b.lat))*Math.sin(rad(b.lon-a.lon)/2)**2;
+  return 2*R*Math.asin(Math.sqrt(x));
+}
+/* מרחק בין שני מטופלים; בלי נ"צ - לפי יישוב בלבד */
+function dist(p, q){
+  if (p.loc && q.loc) return km(p.loc, q.loc);
+  return p.city && p.city.trim() === (q.city||"").trim() ? 1 : 999;
+}
+function orderRoute(list){
+  const located = list.filter(x => x.p.loc), rest = list.filter(x => !x.p.loc).sort((a,b) => (a.p.city||"").localeCompare(b.p.city||""));
+  if (located.length < 2) return [...located, ...rest];
+  const home = parseCoords(db.settings.home);
+  const left = [...located], route = [];
+  let cur = home;
+  if (!cur) { left.sort((a,b) => b.p.loc.lat - a.p.loc.lat); route.push(left.shift()); cur = route[0].p.loc; }
+  while (left.length) {
+    let best = 0;
+    for (let i=1;i<left.length;i++) if (km(cur,left[i].p.loc) < km(cur,left[best].p.loc)) best = i;
+    route.push(left.splice(best,1)[0]); cur = route[route.length-1].p.loc;
+  }
+  /* שיפור 2-opt, כולל חזרה הביתה */
+  const len = r => { const pts = r.map(x => x.p.loc); if (home) { pts.unshift(home); pts.push(home); }
+    return pts.slice(1).reduce((s,p,i) => s + km(pts[i],p), 0); };
+  let best = route, improved = true;
+  while (improved) {
+    improved = false;
+    for (let i=0;i<best.length-1;i++) for (let j=i+1;j<best.length;j++) {
+      const c = [...best.slice(0,i), ...best.slice(i,j+1).reverse(), ...best.slice(j+1)];
+      if (len(c) < len(best) - 0.01) { best = c; improved = true; }
+    }
+  }
+  return [...best, ...rest];
+}
+
+/* מי צריך ביקור בשבוע הזה */
+function candidates(start){
+  const end = addDays(start, 6), out = [];
+  for (const p of db.patients) {
+    if (!isActive(p, start)) continue;
+    const per = periodAt(p.id, end); if (!per) continue;
+    const cat = category(per.category);
+    const vs = visitsOf(p.id).filter(v => v.status !== "cancelled");
+    if (vs.some(v => v.date >= start && v.date <= end && (v.status === "done" || v.date >= today()))) continue;
+    const counted = vs.filter(v => v.status === "done" || v.date >= today());
+    let due, earliest, interval;
+    if (!cat.perMonth) {
+      if (counted.some(v => v.date >= per.from)) continue;
+      interval = 999; due = per.from; earliest = per.from;
+    } else {
+      interval = Math.max(1, Math.floor(30 / cat.perMonth));
+      const last = counted.filter(v => v.date < start).pop();
+      due = last ? addDays(last.date, interval) : per.from;
+      earliest = last ? addDays(due, -Math.floor(interval * 0.3)) : per.from;
+    }
+    if (earliest > end) continue;
+    out.push({ p:{...p, loc:parseCoords(p.coords)}, cat, due, earliest, interval, must: due <= end });
+  }
+  return out.sort((a,b) => a.due.localeCompare(b.due) || a.interval - b.interval);
+}
+
+function buildPlan(start){
+  const s = db.settings;
+  const days = [...Array(7)].map((_,i) => {
+    const date = addDays(start,i);
+    const items = db.visits.filter(v => v.date === date && v.status !== "cancelled").map(v => {
+      const p = patient(v.patientId);
+      return { p:{...p, loc:parseCoords(p.coords)}, cat:category(periodAt(p.id,date).category), visit:v };
+    });
+    return { date, items, open: s.workDays.includes(i) && date >= today() };
+  });
+  const near = (day, c) => day.items.length ? Math.min(...day.items.map(x => dist(x.p, c.p))) : Infinity;
+  const fits = (day, c) => day.open && day.items.length < s.perDay && day.date >= c.earliest && isActive(c.p, day.date);
+  const all = candidates(start), todo = all.filter(c => c.must);
+  const put = (day, c) => { day.items.push({...c, late: day.date > c.due}); c.placed = true; };
+
+  for (const c of todo) {
+    if (c.placed) continue;
+    let options = days.filter(d => fits(d, c));
+    const onTime = options.filter(d => d.date <= c.due);
+    if (onTime.length) options = onTime;
+    if (!options.length) continue;
+    const close = options.filter(d => near(d,c) <= s.radiusKm).sort((a,b) => near(a,c) - near(b,c));
+    /* לא מערבבים באותו יום אזורים רחוקים: עדיף להתריע מאשר לתכנן יום לא ריאלי */
+    const day = close[0] || options.find(d => !d.items.length)
+      || options.filter(d => near(d,c) <= s.radiusKm*3).sort((a,b) => near(a,c) - near(b,c))[0];
+    if (!day) continue;
+    put(day, c);
+    /* ממלאים את אותו יום בשכנים הקרובים ביותר */
+    for (;;) {
+      const n = todo.filter(x => !x.placed && fits(day,x) && near(day,x) <= s.radiusKm).sort((a,b) => near(day,a) - near(day,b))[0];
+      if (!n) break;
+      put(day, n);
+    }
+  }
+  /* ביקורים שעוד לא דחופים - רק אם הם בדרך */
+  for (const c of all.filter(c => !c.must)) {
+    const day = days.filter(d => fits(d,c) && near(d,c) <= s.radiusKm).sort((a,b) => near(a,c) - near(b,c))[0];
+    if (day) put(day, c);
+  }
+  for (const d of days) d.items = orderRoute(d.items);
+  return { days, unplaced: todo.filter(c => !c.placed) };
+}
+
+/* ---------- מסכים ---------- */
+let view = "week", week = weekStartOf(today()), plan = null, search = "";
+function go(v){ view = v; plan = null; render(); }
+function changed(){ plan = null; save(); render(); }
+
+function render(){
+  const bar = $("#bar"), nav = $("#nav");
+  bar.replaceChildren(h("h1", null, "ביקורי בית"));
+  nav.replaceChildren();
+  if (!db) return renderLock();
+  for (const [k,t] of [["week","ביקורים"],["patients","מטופלים"],["report","דוח"],["settings","הגדרות"]])
+    nav.append(btn(t, () => { go(k); scrollTo(0,0); }, view === k ? "on" : ""));
+  bar.append(btn("🔒 נעל", lock));
+  const app = $("#app"); app.replaceChildren();
+  const s = db.settings;
+  if (db.patients.length && (!s.lastBackup || addDays(s.lastBackup,7) <= today()))
+    app.append(h("div",{class:"warn"}, "לא בוצע גיבוי בשבוע האחרון. אם הטלפון יאבד או יוחלף, הכל יימחק. ", btn("גבה עכשיו", backup, "s")));
+  ({week:renderWeek, patients:renderPatients, report:renderReport, settings:renderSettings})[view](app);
+}
+
+function renderWeek(app){
+  if (!plan) plan = buildPlan(week);
+  const suggestions = plan.days.flatMap(d => d.items.filter(x => !x.visit).map(x => ({d,x})));
+  app.append(h("div",{class:"card row"},
+    btn("→ שבוע קודם", () => { week = addDays(week,-7); plan=null; render(); }),
+    h("b", null, fmt(week) + " - " + fmt(addDays(week,6))),
+    btn("שבוע הבא ←", () => { week = addDays(week,7); plan=null; render(); }),
+    suggestions.length ? btn("אשר את ההצעה (" + suggestions.length + ")", () => {
+      for (const {d,x} of suggestions) db.visits.push({id:uid(), patientId:x.p.id, date:d.date, status:"planned", note:"", auto:true});
+      changed();
+    }, "p") : null,
+    btn("תכנן מחדש", () => {
+      if (!confirm("לתכנן מחדש את השבוע? יימחקו רק שיבוצים אוטומטיים שעוד לא בוצעו. ביקורים שקבעת או ערכת ידנית יישארו.")) return;
+      db.visits = db.visits.filter(v => !(v.auto && v.status === "planned" && !v.note && !v.lab && v.date >= today() && v.date >= week && v.date <= addDays(week,6)));
+      changed();
+    })));
+  const open = db.visits.filter(v => v.status === "planned" && v.date < today()).sort((a,b) => a.date.localeCompare(b.date));
+  if (open.length) app.append(h("div",{class:"warn"}, h("b",null,"ביקורים שעברו ולא סומנו (לא נספרים עד שתסמן):"),
+    open.map(v => h("div",{class:"row"}, fmt(v.date) + " · " + patient(v.patientId).name, btn("עדכן", () => editVisit(v), "s")))));
+  if (plan.unplaced.length) app.append(h("div",{class:"warn"}, h("b",null,"לא נכנסו לשבוע (אין מקום, או רק ביום באזור רחוק). שבץ ידנית או הוסף יום: "),
+    plan.unplaced.map(c => c.p.name + " (יעד " + fmt(c.due) + ")").join(", ")));
+  plan.days.forEach((d,i) => {
+    if (!d.items.length && !d.open) return;
+    const card = h("div",{class:"card"});
+    const home = parseCoords(db.settings.home);
+    const links = routeLinks(d.items.filter(x => x.p.loc && !(x.visit && x.visit.status === "done")).map(x => x.p.loc));
+    card.append(h("h2",null, "יום " + DAY_NAMES[i] + " " + fmt(d.date) + " · " + d.items.length + " ביקורים" + (d.date === today() ? " · היום" : "")),
+      links.length ? h("div",{class:"row"}, links.map((url,n) => h("a",{class:"btn s", href:url, target:"_blank", rel:"noreferrer"},
+        links.length > 1 ? "מסלול חלק " + (n+1) : (d.date === today() ? "מסלול היום במפות" : "מסלול במפות")))) : null);
+    let [hh,mm] = db.settings.startTime.split(":").map(Number), clock = hh*60+mm, prev = home;
+    d.items.forEach((x,n) => {
+      const hop = prev && x.p.loc ? km(prev, x.p.loc)*1.4 : null;
+      clock += hop === null ? 20 : Math.round(hop/30*60);
+      const time = String(Math.floor(clock/60)%24).padStart(2,"0") + ":" + String(clock%60).padStart(2,"0");
+      clock += db.settings.visitMin; prev = x.p.loc || prev;
+      card.append(h("div",{class:"item"},
+        h("div",{class:"row"}, h("b",null, (n+1) + ". " + x.p.name),
+          h("span",{class:"tag"}, x.cat.name),
+          h("span",{class:"tag " + (!x.visit ? "sug" : x.visit.status === "done" ? "done" : "")}, x.visit ? STATUS[x.visit.status] : "הצעה"),
+          x.late ? h("span",{class:"tag late"}, "באיחור (יעד " + fmt(x.due) + ")") : null),
+        h("div",{class:"muted"}, "~" + time + " · " + [x.p.address, x.p.city].filter(Boolean).join(", ") + (x.p.phone ? " · " + x.p.phone : "") +
+          (hop !== null ? " · כ-" + hop.toFixed(1) + " ק\"מ מהקודם" : "") + (x.p.loc ? "" : " · חסר מיקום")),
+        h("div",{class:"row", style:"margin-top:6px"},
+          d.date <= today() && !(x.visit && x.visit.status === "done") ? btn("✓ בוצע", () => quickDone(d, x), "s p") : null,
+          x.p.loc ? h("a",{class:"btn s", href:"https://waze.com/ul?ll=" + x.p.loc.lat + "," + x.p.loc.lon + "&navigate=yes", target:"_blank", rel:"noreferrer"}, "Waze") : null,
+          x.p.loc ? h("a",{class:"btn s", href:"https://www.google.com/maps/dir/?api=1&destination=" + x.p.loc.lat + "," + x.p.loc.lon, target:"_blank", rel:"noreferrer"}, "מפות") : null,
+          x.p.phone ? h("a",{class:"btn s", href:"tel:" + x.p.phone.replace(/[^\d+*#]/g,"")}, "חייג") : null,
+          x.visit ? btn("תיעוד", () => editVisit(x.visit), "s") : null,
+          btn("כרטיס", () => showPatient(x.p.id), "s"))));
+    });
+    if (!d.items.length) card.append(h("div",{class:"muted"},"פנוי"));
+    if (d.date < today()) app.append(h("details",null, h("summary",null,"יום " + DAY_NAMES[i] + " " + fmt(d.date) + " (" + d.items.length + ")"), card));
+    else app.append(card);
+  });
+  app.append(h("div",{class:"muted"},"השעות והמרחקים הם הערכה גסה (קו אווירי × 1.4, ‏30 קמ\"ש). הם לא מתחשבים בפקקים."));
+}
+
+/* בדפדפן בטלפון גוגל מפות מקבלת עד 3 עצירות ביניים, ולכן מחלקים לקטעים של 4 */
+function routeLinks(points){
+  const home = parseCoords(db.settings.home), all = points.map(c => c.lat + "," + c.lon);
+  if (all.length < 2) return [];
+  if (home) all.push(home.lat + "," + home.lon);
+  const out = [];
+  for (let i=0;i<all.length;i+=4) {
+    const part = all.slice(i,i+4), q = new URLSearchParams({api:"1", destination:part[part.length-1]});
+    if (part.length > 1) q.set("waypoints", part.slice(0,-1).join("|"));
+    out.push("https://www.google.com/maps/dir/?" + q);
+  }
+  return out;
+}
+/* סימון מהיר בשטח. מקבעים קודם את כל היום, כדי שהתכנון לא יזוז אחרי הסימון */
+function quickDone(d, x){
+  if (!confirm("לסמן ביקור אצל " + x.p.name + " כבוצע?")) return;
+  let target = x.visit;
+  for (const it of d.items) if (!it.visit) {
+    const v = {id:uid(), patientId:it.p.id, date:d.date, status:"planned", note:"", auto:true};
+    db.visits.push(v); if (it === x) target = v;
+  }
+  Object.assign(target, {status:"done", auto:false});
+  changed();
+}
+
+function renderPatients(app){
+  const list = h("div");
+  const fill = () => {
+    const month = today().slice(0,7);
+    list.replaceChildren(...db.patients
+      .filter(p => (p.name + " " + p.tz + " " + p.city).includes(search))
+      .sort((a,b) => !!a.closed - !!b.closed || a.name.localeCompare(b.name,"he"))
+      .map(p => {
+        const cat = category(periodAt(p.id, today()).category);
+        const done = visitsOf(p.id).filter(v => v.status === "done" && v.date.startsWith(month)).length;
+        return h("div",{class:"item row", role:"button", tabindex:"0", style:"cursor:pointer", onclick:() => showPatient(p.id)},
+          h("div",{style:"flex:1"}, h("b",null,p.name),
+            h("div",{class:"muted"}, [p.city, cat.name].join(" · ")),
+            p.closed ? h("span",{class:"tag late"}, "הסתיים " + fmt(p.closed)) : null,
+            parseCoords(p.coords) ? null : h("span",{class:"tag late"},"חסר מיקום")),
+          h("div",{class:"tag"}, cat.perMonth ? done + " / " + cat.perMonth : "חד פעמי"));
+      }));
+  };
+  fill();
+  app.append(h("div",{class:"card"},
+    h("div",{class:"row"}, btn("+ מטופל חדש", () => editPatient(), "p"),
+      h("input",{type:"search", placeholder:"חיפוש: שם / ת\"ז / יישוב", value:search, style:"flex:1;min-width:160px;width:auto", oninput:e => { search = e.target.value; fill(); }})),
+    list));
+}
+
+function validTz(tz){
+  if (!/^\d{5,9}$/.test(tz)) return false;
+  return [...tz.padStart(9,"0")].reduce((s,c,i) => { const n = +c * (i%2 ? 2 : 1); return s + (n > 9 ? n-9 : n); }, 0) % 10 === 0;
+}
+const catSelect = val => h("select",{value:val}, db.categories.map(c => h("option",{value:c.id}, c.name + (c.perMonth ? " (" + c.perMonth + " בחודש)" : ""))));
+
+/* מיקום מהטלפון, כשעומדים בבית המטופל */
+function gps(input, after){
+  if (!navigator.geolocation) return alert("הדפדפן לא תומך באיתור מיקום.");
+  navigator.geolocation.getCurrentPosition(pos => {
+    const {latitude, longitude, accuracy} = pos.coords;
+    if (accuracy > 100 && !confirm("הדיוק נמוך (כ-" + Math.round(accuracy) + " מ'). להשתמש בכל זאת?")) return;
+    input.value = latitude.toFixed(5) + ", " + longitude.toFixed(5);
+    if (after) after();
+  }, () => alert("לא הצלחתי לאתר מיקום. בדוק שאישרת הרשאת מיקום."), {enableHighAccuracy:true, timeout:15000, maximumAge:0});
+}
+
+function editPatient(id){
+  const p = id ? patient(id) : {};
+  const f = {
+    name:h("input",{value:p.name||""}), tz:h("input",{value:p.tz||"", inputmode:"numeric"}),
+    phone:h("input",{value:p.phone||"", type:"tel", inputmode:"tel"}), admitted:h("input",{type:"date", value:p.admitted||today()}),
+    address:h("input",{value:p.address||""}), city:h("input",{value:p.city||""}),
+    coords:h("input",{value:p.coords||"", dir:"ltr", placeholder:"32.08530, 34.78180"}),
+    unit:h("input",{value:p.unit ?? db.settings.unit ?? ""}), nurse:h("input",{value:p.nurse ?? db.settings.nurse ?? ""}),
+  };
+  const cat = catSelect("chf"), visit = h("input",{type:"date"});
+  const submit = () => {
+    const v = Object.fromEntries(Object.entries(f).map(([k,el]) => [k, el.value.trim()]));
+    v.tz = v.tz.replace(/\D/g,"");
+    if (!v.name || !v.tz || !v.admitted || !v.city) return alert("שם, ת\"ז, תאריך קבלה ויישוב הם חובה.");
+    if (!validTz(v.tz) && !confirm("ספרת הביקורת של הת\"ז לא תקינה. לשמור בכל זאת?")) return;
+    v.tz = v.tz.padStart(9,"0");
+    const dup = db.patients.find(x => x.tz === v.tz && x.id !== id);
+    if (dup) return alert("הת\"ז כבר קיימת אצל " + dup.name + ". מעבר קבוצה עושים מתוך הכרטיס, לא ברישום כפול.");
+    if (v.coords) {
+      const c = parseCoords(v.coords);
+      if (!c) return alert("לא זיהיתי מיקום. הדבק קואורדינטות (32.0853, 34.7818) או קישור מלא מגוגל מפות. קישור מקוצר maps.app.goo.gl לא עובד.");
+      v.coords = c.lat + ", " + c.lon;
+    }
+    if (id) Object.assign(p, v);
+    else {
+      const pid = uid();
+      db.patients.push({id:pid, closed:"", ...v});
+      db.periods.push({id:uid(), patientId:pid, category:cat.value, from:v.admitted});
+      if (visit.value) db.visits.push({id:uid(), patientId:pid, date:visit.value, status:"planned", note:""});
+    }
+    closeDlg(); changed();
+  };
+  openDlg(h("h2",null, id ? "עריכת פרטים" : "מטופל חדש"),
+    h("div",{class:"grid"}, field("שם",f.name), field("תעודת זהות",f.tz), field("טלפון",f.phone), field("תאריך קבלה",f.admitted),
+      field("כתובת (רחוב ומספר)",f.address), field("יישוב",f.city), field("יחידה",f.unit), field("אח/ות אחראי/ת",f.nurse),
+      id ? null : field("קבוצה",cat), id ? null : field("מועד ביקור שתואם (לא חובה)",visit)),
+    h("div",{class:"row", style:"margin-bottom:8px"}, btn("📍 אני עכשיו בבית המטופל", () => gps(f.coords), "p")),
+    field("מיקום: קואורדינטות או קישור מלא מגוגל מפות", f.coords),
+    h("div",{class:"row"}, btn("חפש את הכתובת בגוגל מפות", () => {
+      if (!f.city.value.trim()) return alert("מלא כתובת ויישוב קודם.");
+      window.open("https://www.google.com/maps/search/?" + new URLSearchParams({api:"1", query:f.address.value + " " + f.city.value}), "_blank", "noreferrer");
+    }, "s"), h("span",{class:"muted"},"במפות: לחיצה ארוכה על הבית ← העתק את המספרים")),
+    h("div",{class:"row", style:"margin-top:12px"}, btn("שמור", submit, "p"), btn("ביטול", () => id ? showPatient(id) : closeDlg())));
+}
+
+function showPatient(id){
+  const p = patient(id), periods = periodsOf(id);
+  const cat = catSelect(periodAt(id, today()).category), from = h("input",{type:"date", value:today()});
+  const redo = () => { changed(); showPatient(id); };
+  openDlg(
+    h("h2",null, p.name + " · " + p.tz),
+    h("div",{class:"muted"}, [p.address, p.city, p.phone].filter(Boolean).join(" · ") + " · התקבל " + fmt(p.admitted)),
+    h("div",{class:"row"}, btn("ערוך פרטים", () => editPatient(id), "s"),
+      btn(p.closed ? "החזר למעקב" : "סיום מעקב (שחרור / פטירה / מעבר)", () => {
+        if (p.closed) { p.closed = ""; return redo(); }
+        if (!confirm("לסיים מעקב מהיום? ביקורים עתידיים מתוכננים יבוטלו.")) return;
+        p.closed = today();
+        db.visits.forEach(v => { if (v.patientId === id && v.status === "planned" && v.date >= today()) v.status = "cancelled"; });
+        redo();
+      }, "s")),
+    h("h3",null,"היסטוריית קבוצות"),
+    h("table",null, periods.map(x => h("tr",null, h("td",null, category(x.category).name), h("td",null,"מ-" + fmt(x.from)),
+      h("td",null, periods.length > 1 ? btn("מחק", () => { if (confirm("למחוק את הרשומה?")) { db.periods = db.periods.filter(y => y !== x); redo(); } }, "s") : null)))),
+    h("div",{class:"row"}, h("div",{style:"flex:1 1 100%"},cat), h("div",{style:"flex:1"},from), btn("העבר קבוצה", () => {
+      if (!from.value) return;
+      const same = db.periods.find(x => x.patientId === id && x.from === from.value);
+      if (same) same.category = cat.value; else db.periods.push({id:uid(), patientId:id, category:cat.value, from:from.value});
+      redo();
+    }, "s")),
+    h("h3",null,"ביקורים ותיעוד"),
+    btn("+ ביקור", () => editVisit({id:"", patientId:id, date:today(), status:"planned", note:""}), "s"),
+    visitsOf(id).reverse().map(v => h("div",{class:"item"},
+      h("div",{class:"row"}, h("b",null,fmt(v.date)), h("span",{class:"tag " + (v.status === "done" ? "done" : "")}, STATUS[v.status]),
+        btn("עדכן", () => editVisit(v), "s")),
+      h("div",{style:"white-space:pre-wrap"}, v.note))),
+    h("div",{style:"margin-top:12px"}, btn("סגור", closeDlg)));
+}
+
+function editVisit(v){
+  const date = h("input",{type:"date", value:v.date}), note = h("textarea",{rows:"6", value:v.note});
+  const status = h("select",{value:v.status}, Object.entries(STATUS).map(([k,t]) => h("option",{value:k},t)));
+  const lab = h("input",{value:v.lab||""}), reported = h("input",{type:"checkbox", checked:!!v.reported});
+  openDlg(h("h2",null,"ביקור · " + patient(v.patientId).name),
+    h("div",{class:"grid"}, field("תאריך",date), field("מצב",status)),
+    field("תיעוד הביקור (לא נכנס לדוח)", note),
+    field("מעבדה (נכנס לדוח)", lab),
+    h("label",null, reported, " דווח במערכת"),
+    h("div",{class:"row"},
+      btn("שמור", () => {
+        if (!date.value) return alert("חסר תאריך.");
+        if (status.value === "done" && date.value > today()) return alert("אי אפשר לסמן ביקור עתידי כבוצע.");
+        Object.assign(v, {date:date.value, status:status.value, note:note.value.trim(), lab:lab.value.trim(), reported:reported.checked, auto:false});
+        if (!v.id) { v.id = uid(); db.visits.push(v); }
+        closeDlg(); changed();
+      }, "p"),
+      btn("ביטול", closeDlg),
+      v.id ? btn("מחק", () => { if (confirm("למחוק את הביקור והתיעוד שלו?")) { db.visits = db.visits.filter(x => x !== v); closeDlg(); changed(); } }) : null));
+}
+
+function renderSettings(app){
+  const s = db.settings;
+  const num = (key, min) => h("input",{type:"number", inputmode:"numeric", min, value:s[key] ?? (key === "lockMin" ? 15 : min), onchange:e => { s[key] = Math.max(min, +e.target.value || min); changed(); }});
+  app.append(h("div",{class:"card"}, h("h2",null,"תכנון"),
+    h("div",{class:"grid"},
+      field("מקסימום ביקורים ביום", num("perDay",1)),
+      field("משך ביקור ממוצע (דקות)", num("visitMin",5)),
+      field("רדיוס לקיבוץ ביקורים (ק\"מ)", num("radiusKm",1)),
+      field("שעת יציאה", h("input",{type:"time", value:s.startTime, onchange:e => { s.startTime = e.target.value || "08:30"; changed(); }})),
+      field("נקודת יציאה (קואורדינטות / קישור מפות)", h("input",{dir:"ltr", value:s.home, onchange:e => {
+        const t = e.target.value.trim(), c = parseCoords(t);
+        if (t && !c) return alert("לא זיהיתי מיקום.");
+        s.home = c ? c.lat + ", " + c.lon : ""; changed();
+      }}))),
+    h("div",{class:"row", style:"margin-bottom:10px"}, btn("📍 קבע את המיקום הנוכחי כנקודת יציאה", () => {
+      const tmp = {value:""}; gps(tmp, () => { s.home = tmp.value; changed(); });
+    }, "s")),
+    field("נעילה אוטומטית אחרי (דקות)", num("lockMin",1)),
+    h("div",{class:"row"}, "ימי עבודה:", DAY_NAMES.slice(0,6).map((n,i) => h("label",{style:"margin:0"},
+      h("input",{type:"checkbox", checked:s.workDays.includes(i), onchange:e => {
+        s.workDays = e.target.checked ? [...s.workDays, i] : s.workDays.filter(x => x !== i); changed();
+      }}), " " + n)))));
+  app.append(h("div",{class:"card"}, h("h2",null,"קבוצות"),
+    db.categories.map(c => h("div",{class:"row", style:"margin-bottom:6px"},
+      h("input",{value:c.name, style:"flex:1 1 100%", onchange:e => { c.name = e.target.value.trim() || c.name; changed(); }}),
+      c.id === "once" ? h("span",null,"ביקור אחד בלבד") : [h("input",{type:"number", min:1, max:4, value:c.perMonth, style:"width:80px",
+        onchange:e => { c.perMonth = Math.min(4, Math.max(1, Math.round(+e.target.value) || 1)); changed(); }}), "בחודש"],
+      h("input",{type:"number", min:0, value:c.rate||"", placeholder:"₪ לביקור", style:"width:130px",
+        onchange:e => { c.rate = Math.max(0, +e.target.value || 0); changed(); }})))));
+  app.append(h("div",{class:"card"}, h("h2",null,"ברירות מחדל למטופל חדש"),
+    h("div",{class:"grid"}, [["unit","יחידה"],["nurse","אח/ות אחראי/ת"]].map(([k,t]) =>
+      field(t, h("input",{value:s[k]||"", onchange:e => { s[k] = e.target.value.trim(); changed(); }}))))));
+  const file = restoreInput();
+  app.append(h("div",{class:"card"}, h("h2",null,"גיבוי"),
+    h("div",{class:"muted"}, "הגיבוי מוצפן באותה סיסמה. גיבוי אחרון: " + (fmt(s.lastBackup) || "אף פעם")),
+    h("div",{class:"row"}, btn("שמור גיבוי", backup, "p")),
+    field("שחזור מגיבוי", file)));
+}
+
+function restoreInput(){
+  return h("input",{type:"file", onchange:async e => {
+    const f = e.target.files[0]; if (!f) return;
+    const pass = await askPassword("סיסמת הגיבוי"); if (pass === null) return;
+    try {
+      const r = await decrypt(await f.text(), pass);
+      if (db && !confirm("לדרוס את כל הנתונים הנוכחיים בגיבוי (" + r.db.patients.length + " מטופלים)?")) return;
+      db = r.db; cryptoKey = r.key; salt = r.salt; touched = Date.now(); changed();
+    } catch { alert("הקובץ פגום או שהסיסמה שגויה."); }
+  }});
+}
+
+/* בטלפון: תפריט השיתוף של המערכת אם הוא מקבל את הקובץ, אחרת הורדה רגילה */
+async function deliver(blob, name){
+  const file = new File([blob], name, {type:blob.type});
+  if (matchMedia("(pointer:coarse)").matches && navigator.canShare?.({files:[file]})) {
+    try { await navigator.share({files:[file]}); return true; }
+    catch (e) { if (e.name === "AbortError") return false; }
+  }
+  download(blob, name); return true;
+}
+
+async function backup(){
+  const prev = db.settings.lastBackup;
+  db.settings.lastBackup = today();
+  const blob = new Blob([await encrypt()],{type:"application/json"});
+  if (await deliver(blob, "home-visits-" + today() + ".hvbak")) await save();
+  else db.settings.lastBackup = prev;
+  render();
+}
+
+function askPassword(title){
+  return new Promise(resolve => {
+    const input = h("input",{type:"password"});
+    let done = false;
+    const finish = v => { if (done) return; done = true; closeDlg(); resolve(v); };
+    openDlg(h("h2",null,title), h("form",{onsubmit:e => { e.preventDefault(); finish(input.value); }},
+      input, h("div",{class:"row", style:"margin-top:10px"}, h("button",{class:"p"},"אישור"), btn("ביטול", () => finish(null)))));
+    $("#dlg").addEventListener("close", () => finish(null), {once:true});
+  });
+}
+
+/* ---------- דוח חודשי ---------- */
+const HEADERS = ["מספר","שם מטופל","ת.ז","יחידה","אח/ות אחראי/ת","עיר","תאריך קבלה","ימי אשפוז","ימי טיפול","תאריך ביקור",
+  "מספר ביקורים","ביקור הבא","דווח במערכת ?","מעבדה","טיפול","סכום","סטטוס ביקורים"];
+const shortDate = s => s.slice(8) + "/" + s.slice(5,7);
+const dayNum = s => Math.round(toDate(s) / 864e5);
+
+/* שורה לכל מטופל ולכל תקופה בקבוצה שחלה בחודש */
+function reportRows(month){
+  const first = month + "-01", [y,m] = month.split("-").map(Number), last = iso(new Date(Date.UTC(y,m,0,12)));
+  const rows = [];
+  for (const p of [...db.patients].sort((a,b) => a.name.localeCompare(b.name,"he"))) {
+    const periods = periodsOf(p.id);
+    periods.forEach((per,i) => {
+      const next = periods[i+1];
+      const segFrom = i ? per.from : "0000-00-00", segTo = next ? addDays(next.from,-1) : "9999-12-31";
+      const inSeg = v => v.date >= segFrom && v.date <= segTo && v.status !== "cancelled";
+      const all = visitsOf(p.id).filter(inSeg);
+      const done = all.filter(v => v.status === "done" && v.date.startsWith(month));
+      const start = [first, p.admitted, i ? per.from : first].sort().pop();
+      const end = [last, segTo, p.closed || last].sort()[0];
+      const cat = category(per.category);
+      if (!done.length) {
+        if (start > end) return;
+        /* חד פעמי שכבר בוצע בחודש קודם לא חוזר לדוח */
+        if (!cat.perMonth && all.some(v => v.status === "done" && v.date < first)) return;
+      }
+      const upTo = [end, today()].sort()[0];
+      const next1 = all.find(v => v.status === "planned" && v.date >= today());
+      const reported = done.filter(v => v.reported).length;
+      rows.push([
+        rows.length+1, p.name, p.tz, p.unit || db.settings.unit || "", p.nurse || db.settings.nurse || "", p.city, {date:p.admitted},
+        start <= upTo ? dayNum(upTo) - dayNum(start) + 1 : 0,
+        new Set(done.map(v => v.date)).size,
+        done.map(v => shortDate(v.date)).join(", "),
+        done.length,
+        next1 ? {date:next1.date} : "",
+        !done.length ? "" : reported === done.length ? "כן" : reported ? "חלקי (" + reported + "/" + done.length + ")" : "לא",
+        done.filter(v => v.lab).map(v => shortDate(v.date) + ": " + v.lab).join("; "),
+        cat.name,
+        cat.rate ? {money:cat.rate * done.length} : "",
+        done.length >= (cat.perMonth || 1) ? "הושלמו" : "טרם הושלמו",
+      ]);
+    });
+  }
+  return rows;
+}
+
+function summary(rows){
+  const n = rows.length, end = n + 2, range = c => c + "3:" + c + end;
+  const count = (col, idx, val) => ({f: n ? 'COUNTIF(' + range(col) + ',"' + val.replace(/"/g,'""') + '")' : "0", v: rows.filter(r => r[idx] === val).length});
+  const items = [
+    ["סה\"כ הכנסה", {f: n ? "SUM(" + range("P") + ")" : "0", v: rows.reduce((t,r) => t + (r[15].money||0), 0), money:true}],
+    ["סה\"כ מטופלים", {f: n ? "SUMPRODUCT(1/COUNTIF(" + range("C") + "," + range("C") + "))" : "0", v: new Set(rows.map(r => r[2])).size}],
+    ["הושלמו", count("Q",16,"הושלמו")],
+    ["טרם הושלמו", count("Q",16,"טרם הושלמו")],
+  ];
+  const labels = {once:"סה\"כ חד פעמי", chf:"סה\"כ סיעוד מורכב", hospice:"סה\"כ הוספיס / דמנציה", homebound:"סה\"כ מרותק בית"};
+  for (const c of db.categories) items.push([labels[c.id] || "סה\"כ " + c.name, count("O",14,c.name)]);
+  return items;
+}
+
+const xmlEsc = t => String(t).replace(/[^\t\n\r\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu,"")
+  .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+const colName = i => String.fromCharCode(65+i);
+const serial = d => (Date.parse(d + "T00:00:00Z") - Date.UTC(1899,11,30)) / 864e5;
+
+function sheetXml(rows){
+  const sum = summary(rows), side = [];
+  side.push({label:sum[0][0], header:true}, sum[0][1]);
+  for (const [label, val] of sum.slice(1)) side.push({label}, val);
+  const text = (ref, t, st) => '<c r="' + ref + '" t="inlineStr" s="' + st + '"><is><t xml:space="preserve">' + xmlEsc(t) + '</t></is></c>';
+  const cell = (ref, v) => {
+    if (v && v.date) return '<c r="' + ref + '" s="3"><v>' + serial(v.date) + '</v></c>';
+    if (v && v.money !== undefined) return '<c r="' + ref + '" s="4"><v>' + v.money + '</v></c>';
+    if (typeof v === "number") return '<c r="' + ref + '" s="2"><v>' + v + '</v></c>';
+    return text(ref, v ?? "", 2);
+  };
+  const total = Math.max(rows.length, side.length - 1, 15);
+  const out = ['<row r="1" ht="24" customHeight="1">' + text("A1","מעקב מטופלים",5) + '</row>',
+    '<row r="2" ht="32" customHeight="1">' + HEADERS.map((t,i) => text(colName(i)+"2", t, 1)).join("") + text("R2", side[0].label, 1) + '</row>'];
+  for (let i=0;i<total;i++) {
+    const r = i+3, data = rows[i];
+    let x = data ? data.map((v,j) => cell(colName(j)+r, v)).join("") : cell("A"+r, i+1) + HEADERS.slice(1).map((_,j) => cell(colName(j+1)+r, "")).join("");
+    const sv = side[i+1];
+    if (sv) x += sv.label ? text("R"+r, sv.label, 1) : '<c r="R' + r + '" s="' + (sv.money ? 4 : 2) + '"><f>' + xmlEsc(sv.f) + '</f><v>' + sv.v + '</v></c>';
+    out.push('<row r="' + r + '">' + x + '</row>');
+  }
+  const widths = [7,18,12,12,15,12,13,10,10,22,11,13,12,22,24,10,14,22];
+  return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+    '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>' +
+    '<sheetViews><sheetView workbookViewId="0" rightToLeft="1"><pane ySplit="2" topLeftCell="A3" state="frozen"/></sheetView></sheetViews>' +
+    '<cols>' + widths.map((w,i) => '<col min="' + (i+1) + '" max="' + (i+1) + '" width="' + w + '" customWidth="1"/>').join("") + '</cols>' +
+    '<sheetData>' + out.join("") + '</sheetData><mergeCells count="1"><mergeCell ref="A1:R1"/></mergeCells>' +
+    '<pageSetup paperSize="9" orientation="landscape" fitToHeight="0"/></worksheet>';
+}
+
+function xlsxFiles(rows){
+  const head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  const ns = "http://schemas.openxmlformats.org/", rel = ns + "officeDocument/2006/relationships";
+  const xf = (num, font, fill, extra) => '<xf numFmtId="' + num + '" fontId="' + font + '" fillId="' + fill + '" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"' + (extra||"") + '/></xf>';
+  return {
+    "[Content_Types].xml": head + '<Types xmlns="' + ns + 'package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
+    "_rels/.rels": head + '<Relationships xmlns="' + ns + 'package/2006/relationships"><Relationship Id="rId1" Type="' + rel + '/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+    "xl/workbook.xml": head + '<workbook xmlns="' + ns + 'spreadsheetml/2006/main" xmlns:r="' + rel + '"><sheets><sheet name="מעקב מטופלים" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    "xl/_rels/workbook.xml.rels": head + '<Relationships xmlns="' + ns + 'package/2006/relationships"><Relationship Id="rId1" Type="' + rel + '/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="' + rel + '/styles" Target="styles.xml"/></Relationships>',
+    "xl/styles.xml": head + '<styleSheet xmlns="' + ns + 'spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd/mm/yyyy"/></numFmts>' +
+      '<fonts count="3"><font><sz val="11"/><name val="Arial"/></font><font><b/><sz val="11"/><name val="Arial"/></font><font><b/><sz val="16"/><name val="Arial"/></font></fonts>' +
+      '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFD9E7F0"/></patternFill></fill></fills>' +
+      '<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"/><right style="thin"/><top style="thin"/><bottom style="thin"/><diagonal/></border></borders>' +
+      '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="6">' +
+      '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' + xf(0,1,2,' horizontal="center" wrapText="1"') + xf(0,0,0,' wrapText="1"') + xf(164,0,0) + xf(3,0,0) + xf(0,2,0,' horizontal="center"') +
+      '</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
+    "xl/worksheets/sheet1.xml": sheetXml(rows),
+  };
+}
+
+/* ZIP ללא דחיסה - מספיק ל-xlsx, בלי ספריות חיצוניות */
+function zip(files){
+  const crcTable = [...Array(256)].map((_,n) => { for (let k=0;k<8;k++) n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
+  const crc = b => (b.reduce((c,x) => crcTable[(c ^ x) & 255] ^ (c >>> 8), 0xFFFFFFFF) ^ 0xFFFFFFFF) >>> 0;
+  const rec = (...parts) => { const out = []; for (const [n,size] of parts) for (let i=0;i<size;i++) out.push((n >>> (8*i)) & 255); return new Uint8Array(out); };
+  const enc = new TextEncoder(), body = [], dir = []; let offset = 0;
+  for (const [name, content] of Object.entries(files)) {
+    const n = enc.encode(name), d = enc.encode(content);
+    const common = [[20,2],[0,2],[0,2],[0,2],[33,2],[crc(d),4],[d.length,4],[d.length,4],[n.length,2],[0,2]];
+    const local = rec([0x04034b50,4], ...common);
+    body.push(local, n, d);
+    dir.push(rec([0x02014b50,4],[20,2], ...common, [0,2],[0,2],[0,2],[0,4],[offset,4]), n);
+    offset += local.length + n.length + d.length;
+  }
+  const count = Object.keys(files).length, dirSize = dir.reduce((s,x) => s + x.length, 0);
+  return new Blob([...body, ...dir, rec([0x06054b50,4],[0,2],[0,2],[count,2],[count,2],[dirSize,4],[offset,4],[0,2])],
+    {type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
+}
+
+function download(blob, name){
+  const a = h("a",{href:URL.createObjectURL(blob), download:name});
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+let reportMonth = today().slice(0,7);
+function renderReport(app){
+  const rows = reportRows(reportMonth);
+  const show = v => v && v.date ? fmt(v.date) : v && v.money !== undefined ? v.money.toLocaleString("he-IL") : String(v);
+  app.append(h("div",{class:"card row"},
+    h("input",{type:"month", value:reportMonth, style:"width:auto", onchange:e => { if (e.target.value) { reportMonth = e.target.value; render(); } }}),
+    btn("הפק קובץ Excel", () => {
+      if (!confirm("הקובץ יכיל שמות ות\"ז בלי הצפנה. לשמור ולשלוח רק למקום מאושר. להוריד?")) return;
+      deliver(zip(xlsxFiles(reportRows(reportMonth))), "maakav-" + reportMonth + ".xlsx");
+    }, "p")));
+  if (db.categories.some(c => !c.rate)) app.append(h("div",{class:"warn"}, "לא הוגדר תעריף לכל הקבוצות, ולכן עמודת הסכום תהיה חלקית או ריקה. הגדרה: הגדרות ← קבוצות."));
+  app.append(h("div",{class:"card"}, summary(rows).map(([label,v]) => h("span",{class:"tag", style:"margin:2px"}, label + ": " + v.v.toLocaleString("he-IL"))),
+    rows.map(r => h("details",{class:"item"},
+      h("summary",null, h("b",null,r[1]), " · " + r[10] + " ביקורים · " + r[16]),
+      h("table",null, HEADERS.map((t,i) => h("tr",null, h("th",null,t), h("td",null,show(r[i])))))))));
+}
+
+/* ---------- נעילה ---------- */
+function renderLock(){
+  const exists = !!localStorage.getItem(KEY);
+  const p1 = h("input",{type:"password", autocomplete:"off"}), p2 = h("input",{type:"password", autocomplete:"off"});
+  const submit = async e => {
+    e.preventDefault();
+    try {
+      if (exists) {
+        const r = await decrypt(localStorage.getItem(KEY), p1.value);
+        db = r.db; cryptoKey = r.key; salt = r.salt;
+        navigator.storage?.persist?.();
+      } else {
+        if (p1.value.length < 8) return alert("לפחות 8 תווים.");
+        if (p1.value !== p2.value) return alert("הסיסמאות לא זהות.");
+        salt = crypto.getRandomValues(new Uint8Array(16));
+        cryptoKey = await deriveKey(p1.value, salt);
+        db = emptyDb(); await save(); navigator.storage?.persist?.();
+      }
+      touched = Date.now(); view = "week"; plan = null; render();
+    } catch { alert("סיסמה שגויה."); }
+  };
+  $("#app").replaceChildren(h("form",{class:"card", style:"max-width:380px;margin:40px auto", onsubmit:submit},
+    h("h2",null, exists ? "כניסה" : "בחירת סיסמה"),
+    !exists && !isInstalled() ? h("div",{class:"warn"}, h("b",null,"קודם התקן, אחר כך צור סיסמה. "),
+      "iPhone: ב-Safari ← שיתוף ← הוסף למסך הבית. Android: ב-Chrome ← תפריט ⋮ ← הוסף למסך הבית / התקן. אחר כך פתח מהאייקון.") : null,
+    exists ? null : h("div",{class:"warn"},"אין שחזור סיסמה. אם תשכח אותה, הנתונים אבודים."),
+    field("סיסמה",p1), exists ? null : field("אימות סיסמה",p2),
+    h("button",{class:"p"}, exists ? "פתח" : "צור"),
+    exists ? null : h("div",{style:"margin-top:16px"}, field("יש לך כבר קובץ גיבוי? שחזר ממנו", restoreInput()))));
+}
+async function lock(){
+  await saving;
+  db = cryptoKey = salt = plan = null; search = "";
+  if ($("#dlg").open) closeDlg();
+  $("#dlg").replaceChildren();
+  render();
+}
+/* טיימרים נעצרים ברקע בטלפון, ולכן בודקים לפי השעון */
+let touched = Date.now();
+function checkIdle(){ if (db && Date.now() - touched > (db.settings.lockMin || 15)*60000) lock(); }
+for (const ev of ["pointerdown","keydown","input"]) document.addEventListener(ev, () => { checkIdle(); touched = Date.now(); }, true);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) checkIdle(); });
+setInterval(checkIdle, 30000);
+const isInstalled = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+if ("serviceWorker" in navigator && location.protocol.startsWith("http")) navigator.serviceWorker.register("sw.js");
+/* שני חלונות פתוחים היו דורסים זה את זה */
+window.addEventListener("storage", e => { if (e.key === KEY && db) { alert("הנתונים השתנו בחלון אחר. החלון הזה ננעל."); db = null; lock(); } });
+render();
+</script>
+</body>
+</html>
